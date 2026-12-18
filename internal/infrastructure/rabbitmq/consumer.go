@@ -2,14 +2,13 @@ package rabbitmq
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"log"
 	"runtime"
 	"sync"
 
 	"github.com/Julia-Marcal/event-driven-transactions/internal/core/service"
-	"github.com/Julia-Marcal/event-driven-transactions/internal/dto"
+	"github.com/Julia-Marcal/event-driven-transactions/internal/events"
 	"github.com/Julia-Marcal/event-driven-transactions/internal/infrastructure/mongodb"
 	amqp "github.com/rabbitmq/amqp091-go"
 )
@@ -103,10 +102,10 @@ func (c *Consumer) consumeLoop(msgs <-chan amqp.Delivery) {
 	jobs := make(chan amqp.Delivery, 100)
 
 	defer close(c.doneCh)
-	ts := service.TransactionService{Logger: c.logger}
+	ps := service.ProjectionService{Logger: c.logger}
 
 	for i := 0; i < workersLimit(); i++ {
-		go c.worker(i, jobs, ts)
+		go c.worker(i, jobs, ps)
 	}
 
 	for {
@@ -126,11 +125,11 @@ func (c *Consumer) consumeLoop(msgs <-chan amqp.Delivery) {
 	}
 }
 
-func (c *Consumer) worker(id int, jobs <-chan amqp.Delivery, ts service.TransactionService) {
+func (c *Consumer) worker(id int, jobs <-chan amqp.Delivery, ps service.ProjectionService) {
 	ctx := context.Background()
 
 	for m := range jobs {
-		err := c.Process(m.Body, &m, ts, ctx)
+		err := c.Process(m.Body, &m, ps, ctx)
 		if err != nil {
 			c.logger.Printf("[CONSUMER][WORKER %d] handler error: %v", id, err)
 			_ = m.Nack(false, true)
@@ -139,43 +138,35 @@ func (c *Consumer) worker(id int, jobs <-chan amqp.Delivery, ts service.Transact
 	}
 }
 
-func (c *Consumer) Process(body []byte, d *amqp.Delivery, ts service.TransactionService, ctx context.Context) error {
+func (c *Consumer) Process(body []byte, d *amqp.Delivery, ps service.ProjectionService, ctx context.Context) error {
 	var processed sync.Map
-	c.logger.Printf("[CONSUMER] received message: %s", string(body))
-	var req dto.CreateTransactionRequest
-	if err := json.Unmarshal(body, &req); err != nil {
+	c.logger.Printf("[CONSUMER] received message id=%s type=%s", d.MessageId, d.Type)
+
+	evt, err := events.DecodeTransactionCreated(body)
+	if err != nil {
 		_ = d.Nack(false, false)
-		c.logger.Printf("[CONSUMER] failed to unmarshal message: %v", err)
+		c.logger.Printf("[CONSUMER] invalid event (non-retriable): %v", err)
 		return err
 	}
 
-	if _, ok := processed.Load(req.IdempotencyKey); ok {
+	if _, ok := processed.Load(evt.EventID); ok {
 		d.Ack(false)
 		return nil
 	}
 
-	if err := req.Validate(); err != nil {
-		_ = d.Nack(false, false)
-		c.logger.Printf("[CONSUMER] validation error: %v", err)
-		return err
-	}
-
-	_, err := ts.CreateAndPublish(ctx, req)
-	if err != nil {
-		if errors.Is(err, mongodb.ErrAccountNotFound) ||
-			errors.Is(err, mongodb.ErrInsufficientFunds) ||
-			errors.Is(err, mongodb.ErrDuplicateIdempotencyKey) {
+	if err := ps.Apply(ctx, evt); err != nil {
+		if errors.Is(err, mongodb.ErrAlreadyProcessed) {
 			_ = d.Nack(false, false)
-			c.logger.Printf("[CONSUMER] discarding message (non-retriable): %v", err)
+			c.logger.Printf("[CONSUMER] duplicate event %s: %v", evt.EventID, err)
 			return err
 		}
 		_ = d.Nack(false, true)
-		c.logger.Printf("[CONSUMER] failed to process message: %v", err)
+		c.logger.Printf("[CONSUMER] failed to project event %s: %v", evt.EventID, err)
 		return err
 	}
 
-	processed.Store(req.IdempotencyKey, true)
-	c.logger.Printf("[CONSUMER] successfully processed message for account: %s", req.AccountID)
+	processed.Store(evt.EventID, true)
+	c.logger.Printf("[CONSUMER] projected event %s for account %s", evt.EventID, evt.Data.AccountID)
 	_ = d.Ack(true)
 	return nil
 }

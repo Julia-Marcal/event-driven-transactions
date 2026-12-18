@@ -1,20 +1,26 @@
 version: "3.8"
 
+# Infra do balance-service: só o banco da projeção.
+# O RabbitMQ sobe pelo compose do ledger-service (dono da exchange);
+# este serviço se conecta a ele em localhost:5672.
+
 services:
-  rabbitmq:
-    # Official RabbitMQ image with management UI
-    image: rabbitmq:3.13-management
-    container_name: rabbitmq
+  mongodb:
+    image: mongo:7
+    container_name: balance-mongodb
+    restart: always
+    # Replica set de um nó: a projeção grava em transação.
+    command: ["--replSet", "rs1", "--bind_ip_all"]
     ports:
-      - "5672:5672"   # AMQP protocol
-      - "15672:15672" # Management UI
-    environment:
-      RABBITMQ_DEFAULT_USER: guest
-      RABBITMQ_DEFAULT_PASS: guest
-    restart: unless-stopped
+      - "27018:27017"
+    volumes:
+      - balance_mongo_data:/data/db
     healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "ping"]
-      interval: 30s
+      test: ["CMD", "mongosh", "--quiet", "--eval", "try { rs.status().ok } catch (e) { rs.initiate({_id: 'rs1', members: [{_id: 0, host: 'localhost:27017'}]}).ok }"]
+      interval: 5s
       timeout: 10s
-      retries: 5
-      start_period: 10s
+      retries: 10
+      start_period: 5s
+
+volumes:
+  balance_mongo_data:

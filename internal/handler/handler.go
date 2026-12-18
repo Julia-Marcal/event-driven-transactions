@@ -1,10 +1,11 @@
-// Package handler implements HTTP handlers for transaction APIs.
+// Package handler implements the read-only HTTP API of the balance-service.
 package handler
 
 import (
-	"encoding/json"
-	"io"
+	"context"
+	"errors"
 	"net/http"
+	"time"
 
 	"github.com/Julia-Marcal/event-driven-transactions/internal/core/service"
 	"github.com/Julia-Marcal/event-driven-transactions/internal/dto"
@@ -12,45 +13,70 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-var svc *service.TransactionService
+// GetBalance handles GET /accounts/:accountId/balance
+func GetBalance(c *gin.Context) {
+	var uri dto.AccountURI
+	if err := c.ShouldBindUri(&uri); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid account id"})
+		return
+	}
 
-func Init(s *service.TransactionService) {
-	svc = s
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
+	defer cancel()
+
+	b, err := service.GetBalance(ctx, uri.AccountID)
+	if errors.Is(err, mongodb.ErrNotFound) {
+		c.JSON(http.StatusNotFound, gin.H{"error": "no transactions projected for this account yet"})
+		return
+	}
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "query failed"})
+		return
+	}
+	c.JSON(http.StatusOK, b)
 }
 
-// CreateTransaction handles POST /transactions
-func CreateTransaction(c *gin.Context) {
-	b, err := io.ReadAll(c.Request.Body)
+func GetStatement(c *gin.Context) {
+	var uri dto.AccountURI
+	if err := c.ShouldBindUri(&uri); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid account id"})
+		return
+	}
+	var q dto.StatementQuery
+	if err := c.ShouldBindQuery(&q); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid query params"})
+		return
+	}
+
+	from, err := parseTime(q.From)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid from param", "details": err.Error()})
 		return
 	}
-	defer c.Request.Body.Close()
-
-	var req dto.CreateTransactionRequest
-	if err := json.Unmarshal(b, &req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid json"})
-		return
-	}
-
-	ctx := c.Request.Context()
-	event, err := svc.CreateAndPublish(ctx, req)
+	to, err := parseTime(q.To)
 	if err != nil {
-		if err == mongodb.ErrDuplicateIdempotencyKey {
-			c.JSON(http.StatusOK, gin.H{"message": "already processed"})
-			return
-		}
-		switch err.Error() {
-		case "amount must be greater than zero", "currency must be a 3-letter code", "account_id is required", "type must be 'credit' or 'debit'":
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		default:
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "internal error"})
-		}
-		svc.Log("failed to create/publish transaction: %v", err)
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid to param", "details": err.Error()})
 		return
 	}
 
-	c.JSON(http.StatusOK, event)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	defer cancel()
 
-	c.Status(http.StatusAccepted)
+	entries, err := service.GetStatement(ctx, uri.AccountID, from, to)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "query failed"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"account_id": uri.AccountID, "entries": entries})
+}
+
+func parseTime(v string) (*time.Time, error) {
+	if v == "" {
+		return nil, nil
+	}
+	t, err := time.Parse(time.RFC3339, v)
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
 }

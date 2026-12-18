@@ -30,7 +30,7 @@ func Connect(ctx context.Context) (*mongo.Client, error) {
 			}
 			uri = fmt.Sprintf("mongodb://%s:%s@%s/%s?authSource=admin", cu, cp, host, db)
 		} else {
-			uri = "mongodb://localhost:27017"
+			uri = "mongodb://localhost:27018/?directConnection=true"
 		}
 	}
 
